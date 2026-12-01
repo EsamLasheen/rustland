@@ -70,6 +70,9 @@ const SNAP_LIMIT: u8 = 4;
 const SNAP_WINDOW: Duration = Duration::from_secs(3);
 /// Timer on the manager window that measures re-placed windows again ([`Engine::recheck`]).
 const RECHECK_TIMER: usize = 1;
+/// Every 2 s the manager checks its picture against the screen ([`Engine::audit`]).
+const AUDIT_TIMER: usize = 2;
+const AUDIT_MS: u32 = 2000;
 /// A rule-placed window opened this soon after the user's last input was launched by them and
 /// is followed even during the start grace (the shell restarts after a pause, deploy or crash).
 const LAUNCHED_BY_USER_MS: u32 = 8000;
@@ -334,6 +337,7 @@ enum Event {
     DragEnd((i32, i32)),
     Display,
     Recheck,
+    Audit,
     Shutdown,
 }
 
@@ -505,6 +509,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         MSG_DRAG_END => dispatch(Event::DragEnd(unpack(w.0 as u64))),
         WM_DISPLAYCHANGE => dispatch(Event::Display),
+        WM_TIMER if w.0 == AUDIT_TIMER => dispatch(Event::Audit),
         WM_TIMER if w.0 == RECHECK_TIMER => {
             let _ = KillTimer(Some(h), RECHECK_TIMER);
             dispatch(Event::Recheck);
@@ -567,6 +572,20 @@ unsafe fn frame(h: HWND) -> Option<(RECT, RECT)> {
         vr = wr;
     }
     Some((wr, vr))
+}
+
+/// Cloaked by the app itself (DWM_CLOAKED_APP), not by the shell for another virtual desktop.
+unsafe fn cloaked_by_app(h: HWND) -> bool {
+    let mut cloaked = 0u32;
+    DwmGetWindowAttribute(
+        h,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut c_void,
+        std::mem::size_of::<u32>() as u32,
+    )
+    .is_ok()
+        && cloaked & 1 != 0
+        && cloaked & 2 == 0
 }
 
 unsafe fn is_cloaked(h: HWND) -> bool {
@@ -884,6 +903,8 @@ struct Engine {
     pending: HashMap<isize, Rect>,
     /// Last visual rect requested per window (to detect windows refusing their tile).
     placed: HashMap<isize, Rect>,
+    /// Audits in a row that found a tiled window away from its tile (see [`Engine::audit`]).
+    drift: HashMap<isize, u8>,
     /// Re-placements of windows that moved themselves out of their tile: (window start, count).
     snaps: HashMap<isize, (Instant, u8)>,
     /// Last min-size re-layout per window (rate limit).
@@ -917,6 +938,7 @@ impl Engine {
             insets: HashMap::new(),
             pending: HashMap::new(),
             placed: HashMap::new(),
+            drift: HashMap::new(),
             refit: HashMap::new(),
             recheck: Vec::new(),
             snaps: HashMap::new(),
@@ -943,6 +965,7 @@ impl Engine {
                 Event::Display => {
                     self.display();
                 }
+                Event::Audit => self.audit(),
                 Event::Recheck => {
                     for key in std::mem::take(&mut self.recheck) {
                         let h = hwnd(key);
@@ -1062,6 +1085,67 @@ impl Engine {
             self.model.on_foreground(id(fg), &mut self.out);
         }
         self.bar_dirty = true;
+        let _ = SetTimer(Some(hwnd(WINDOW.load(Ordering::Acquire))), AUDIT_TIMER, AUDIT_MS, None);
+    }
+
+    /// Events can be missed or arrive in an order the manager cannot follow (an app hides and shows
+    /// its window again, cloaks itself, or restores its own saved position after leaving maximized),
+    /// and the picture then stayed wrong until a restart: a window floating over the others while its
+    /// tile stood empty. Every 2 s:
+    /// * a tiled window that is gone, hidden or cloaked by its app leaves the layout;
+    /// * a visible app window the manager does not know is taken in, as if it had just opened;
+    /// * a tiled window found away from its tile twice in a row is put back (origin only: a window
+    ///   that cannot shrink grows right and down from it, and that is handled elsewhere).
+    unsafe fn audit(&mut self) {
+        if self.drag.is_some() || self.movesize.is_some() {
+            return;
+        }
+        for (wid, _) in self.model.visible_tiles() {
+            let key = wid as isize;
+            let h = hwnd(key);
+            let gone = !IsWindow(Some(h)).as_bool()
+                || (!self.is_suppressed(key) && (!IsWindowVisible(h).as_bool() || cloaked_by_app(h)));
+            if gone {
+                if let Ok(p) = crate::platform::paths() {
+                    crate::platform::log(&p, &format!("wm audit: window {key} is gone from the screen, its tile closes"));
+                }
+                self.model.closed(wid, &mut self.out);
+                self.forget(key);
+                continue;
+            }
+            if self.is_suppressed(key) || IsIconic(h).as_bool() || IsZoomed(h).as_bool() || covers_monitor(h) {
+                self.drift.remove(&key);
+                continue;
+            }
+            let (Some(placed), Some((_, vr))) = (self.placed.get(&key).copied(), frame(h)) else {
+                continue;
+            };
+            let v = to_rect(vr);
+            if (v.x - placed.x).abs() > 8 || (v.y - placed.y).abs() > 8 {
+                let n = self.drift.entry(key).or_insert(0);
+                *n += 1;
+                if *n >= 2 {
+                    self.drift.remove(&key);
+                    self.place(h, placed);
+                }
+            } else {
+                self.drift.remove(&key);
+            }
+        }
+        self.drift.retain(|k, _| self.placed.contains_key(k));
+        // windows that opened or came back while an event was missed
+        let mut list: Vec<isize> = Vec::new();
+        let _ = EnumWindows(Some(collect_window), LPARAM(&mut list as *mut Vec<isize> as isize));
+        for key in list {
+            let h = hwnd(key);
+            if self.model.window(id(h)).is_none()
+                && IsWindowVisible(h).as_bool()
+                && !IsIconic(h).as_bool()
+                && !is_cloaked(h)
+            {
+                self.try_manage(h);
+            }
+        }
     }
 
     /// Re-read monitors and re-lay out everything. False when no monitor could be read.

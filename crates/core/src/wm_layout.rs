@@ -974,6 +974,12 @@ impl Model {
     pub fn active_workspace(&self, mon: usize) -> Option<usize> {
         self.monitors.get(mon).map(|m| m.active)
     }
+    /// Tiled windows on every monitor's visible workspace, with their tile.
+    pub fn visible_tiles(&self) -> Vec<(WinId, Rect)> {
+        (0..self.monitors.len())
+            .flat_map(|m| self.layout_of(m, self.monitors[m].active))
+            .collect()
+    }
     pub fn focused_window(&self) -> Option<WinId> {
         let m = &self.monitors[self.focused_monitor];
         m.workspaces[m.active].focused
