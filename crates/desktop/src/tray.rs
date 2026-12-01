@@ -721,6 +721,21 @@ fn broadcast_taskbar_created() {
     }
 }
 
+/// The process is Windows Explorer.
+fn is_explorer(pid: u32) -> bool {
+    use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(h);
+        ok && String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase().ends_with(r"\explorer.exe")
+    }
+}
+
 /// Explorer's real tray window: first `Shell_TrayWnd` not owned by this process.
 fn explorer_tray(own: HWND) -> Option<HWND> {
     let me = unsafe { GetCurrentProcessId() };
@@ -1176,6 +1191,10 @@ impl Tray {
             if pid != 0 {
                 let _ = AllowSetForegroundWindow(pid);
             }
+            // Explorer's own icons (Bluetooth, Safely Remove Hardware) are version 4, but they never
+            // re-register when we ask, so their version is never seen: version 0 sent them a click
+            // at (0, 0) (the menu opened in the corner) and no WM_CONTEXTMENU (right-click did nothing)
+            let version = if version == 0 && pid != 0 && is_explorer(pid) { NOTIFYICON_VERSION_4 } else { version };
             for (wp, lp) in compose_click(version, uid, click, at.x, at.y) {
                 let _ = PostMessageW(Some(owner), callback, WPARAM(wp), LPARAM(lp));
             }
