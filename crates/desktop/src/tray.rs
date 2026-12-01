@@ -787,6 +787,62 @@ fn forward(own: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     }
 }
 
+/// `Shell_NotifyIconGetRect`: "where is my icon?" (`dwData == 3`). Apps place their menus and
+/// flyouts from the answer (Bluetooth, Wi-Fi tools, VPNs).
+const COPYDATA_ICON_RECT: usize = 3;
+const ICON_RECT_MAGIC: u32 = 0x3475_3423;
+
+/// Screen rectangles (left, top, right, bottom; physical pixels) of the icons on the bar, by id.
+static ICON_RECTS: Mutex<Vec<(String, [i32; 4])>> = Mutex::new(Vec::new());
+/// The icon last clicked on the bar and where: the answer for an icon not (or no longer) shown.
+static LAST_CLICK: Mutex<Option<(String, POINT)>> = Mutex::new(None);
+
+/// The bar painted its tray icons here.
+pub fn set_icon_rects(rects: Vec<(String, [i32; 4])>) {
+    *ICON_RECTS.lock().unwrap_or_else(|p| p.into_inner()) = rects;
+}
+
+/// Answer `Shell_NotifyIconGetRect` with the icon's place on the bar. Explorer's own answer would
+/// be its hidden taskbar: (0, 0), so the app's menu opened over the top-left of the bar and seemed
+/// stuck there. `None` = not one of ours, let Explorer answer.
+fn icon_rect_reply(buf: &[u8]) -> Option<LRESULT> {
+    let u32_at = |o: usize| buf.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    if u32_at(0)? != ICON_RECT_MAGIC {
+        return None;
+    }
+    let corner = u32_at(4)?; // 1: top-left, 2: bottom-right
+    let hwnd = u32_at(16)? as isize;
+    let uid = u32_at(20)?;
+    let guid: [u8; 16] = buf.get(24..40).map(|g| g.try_into().unwrap_or([0; 16])).unwrap_or([0; 16]);
+    let id = {
+        let shared = CTX.with(|c| c.borrow().clone())?;
+        let t = shared.lock();
+        t.entries
+            .iter()
+            .find(|e| match &e.key {
+                Key::Guid(g) => guid != [0; 16] && *g == guid,
+                Key::Win(h, u) => guid == [0; 16] && *h as u32 as isize == hwnd && *u == uid,
+            })
+            .map(Entry::id)?
+    };
+    let rect = ICON_RECTS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .find(|(i, _)| *i == id)
+        .map(|(_, r)| *r)
+        .or_else(|| {
+            LAST_CLICK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .filter(|(i, _)| *i == id)
+                .map(|(_, p)| [p.x - 8, p.y - 8, p.x + 8, p.y + 8])
+        })?;
+    let (x, y) = if corner == 2 { (rect[2], rect[3]) } else { (rect[0], rect[1]) };
+    Some(LRESULT(((x as u16 as u32) | ((y as u16 as u32) << 16)) as isize))
+}
+
 /// Handles a `WM_COPYDATA` tray notification. Never holds locks while forwarding.
 unsafe fn on_copydata(own: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let cds = lp.0 as *const COPYDATASTRUCT;
@@ -794,6 +850,12 @@ unsafe fn on_copydata(own: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if !cds.is_null() {
         let cds = &*cds;
         let len = cds.cbData as usize;
+        if cds.dwData == COPYDATA_ICON_RECT && !cds.lpData.is_null() && len <= MAX_COPYDATA {
+            let buf = std::slice::from_raw_parts(cds.lpData as *const u8, len);
+            if let Some(r) = icon_rect_reply(buf) {
+                return r;
+            }
+        }
         if cds.dwData == COPYDATA_TRAY && !cds.lpData.is_null() && len <= MAX_COPYDATA {
             is_tray = true;
             let buf = std::slice::from_raw_parts(cds.lpData as *const u8, len);
@@ -1070,7 +1132,30 @@ impl Tray {
     }
 
     /// Simulates a click on icon `id`; `at` is the screen point (used by menus).
+    /// Process that owns the icon.
+    pub fn owner_pid(&self, id: &str) -> Option<u32> {
+        let hwnd = self.shared.lock().find(id).map(|e| e.hwnd)?;
+        let mut p = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut p));
+        }
+        (p != 0).then_some(p)
+    }
+
+    /// Some icon in the tray belongs to this process.
+    pub fn owns_icon(&self, pid: u32) -> bool {
+        let hwnds: Vec<isize> = self.shared.lock().entries.iter().map(|e| e.hwnd).collect();
+        hwnds.into_iter().any(|h| {
+            let mut p = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(HWND(h as *mut _), Some(&mut p));
+            }
+            p == pid
+        })
+    }
+
     pub fn click(&self, id: &str, click: Click, at: POINT) {
+        *LAST_CLICK.lock().unwrap_or_else(|p| p.into_inner()) = Some((id.to_string(), at));
         let target = {
             let mut t = self.shared.lock();
             if t.prune(is_window) {

@@ -373,6 +373,14 @@ pub fn tray_icons() -> Vec<crate::topbar::TrayIcon> {
     })
     .collect()
 }
+/// A tray icon belongs to this process (its popups are the ones a bar click should close).
+pub fn tray_owner(pid: u32) -> bool {
+    S.with(|s| s.borrow().tray.as_ref().is_some_and(|t| t.owns_icon(pid)))
+}
+/// Process that owns a tray icon.
+pub fn tray_owner_pid(id: &str) -> Option<u32> {
+    S.with(|s| s.borrow().tray.as_ref().and_then(|t| t.owner_pid(id)))
+}
 pub fn tray_click(id: &str, right: bool) {
     let mut at = POINT::default();
     unsafe {

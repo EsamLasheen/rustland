@@ -86,6 +86,8 @@ const T_RESUME: usize = 44;
 const T_EDGE_DWELL: usize = 45;
 /// Rasto's own frames while he sits on the bar (timer on his window).
 const T_PET_FX: usize = 46;
+/// After a tray click: look for that app's menu opening over the bar (see [`watch_tray_menu`]).
+const T_TRAY_MENU: usize = 47;
 /// How long the pointer must stay at the left edge before the hidden side bar opens.
 const EDGE_DWELL_MS: u32 = 300;
 /// At most one remark about the machine in this many seconds.
@@ -192,6 +194,8 @@ struct Shell {
     cap_anim: Option<Anim>,
     /// The app that had the keyboard before the capsule card opened (given back on close).
     cap_prev: HWND,
+    /// Last real app window (with a title bar) that had the foreground.
+    last_app: HWND,
     /// Top-bar micro-animations (battery, workspace slide, counters).
     bar_fx: crate::fx::BarFx,
     /// Bar, capsule and left bar are hidden for a fullscreen window in front.
@@ -298,6 +302,23 @@ fn paint(role: Role) {
                 let st = &s.top;
                 let mut hits = vec![];
                 let _ = render::present(h, w, ht, k, |c| hits = topbar::paint(c, wd, &t, st));
+                // apps ask the tray where their icon is (to place their menu): tell it, in pixels
+                crate::tray::set_icon_rects(
+                    hits.iter()
+                        .filter_map(|(rc, hit)| match hit {
+                            topbar::Hit::Tray(id) => Some((
+                                id.clone(),
+                                [
+                                    r.left + (rc.x * k).round() as i32,
+                                    r.top + (rc.y * k).round() as i32,
+                                    r.left + ((rc.x + rc.w) * k).round() as i32,
+                                    r.top + ((rc.y + rc.h) * k).round() as i32,
+                                ],
+                            )),
+                            _ => None,
+                        })
+                        .collect(),
+                );
                 s.hits_bar = hits;
                 sync_home_rasto(s);
             }
@@ -932,6 +953,10 @@ fn open_panel(tab: Tab) {
 /// (Focus-follows-mouse waits while they are open, so passing windows on the way does not count.)
 fn dismiss_on_switch() {
     let fg = unsafe { GetForegroundWindow() };
+    let titled = unsafe { GetWindowLongW(fg, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0 };
+    if titled && !is_own(fg) && crate::shell::is_app_window(fg) {
+        with(|s| s.last_app = fg);
+    }
     if is_own(fg) || !crate::shell::is_app_window(fg) {
         return;
     }
@@ -941,6 +966,67 @@ fn dismiss_on_switch() {
     }
     if cap_open {
         open_capsule(tab.unwrap_or(capsule::Tab::Weather));
+    }
+}
+
+/// A click on the bar while another program's popup holds the foreground (a tray app's menu or
+/// flyout: iolo, Bluetooth, VPNs). Those close when they lose focus, but the bar never takes focus,
+/// so they stayed over the tray icons and swallowed the next click. Focus goes back to the app the
+/// user was in, which closes the popup the way a click on Windows' own taskbar would.
+fn close_foreign_popup() {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() || is_own(fg) {
+            return;
+        }
+        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+        // a normal, shown app window: leave it alone (tray apps often hold the foreground with a
+        // hidden window of theirs while their popup shows: that counts as a popup)
+        if style & WS_CAPTION.0 == WS_CAPTION.0 && IsWindowVisible(fg).as_bool() {
+            return;
+        }
+        // only a tray app's popup; never the desktop or Windows' own shell windows
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(fg, &mut cls).max(0) as usize;
+        let cls = String::from_utf16_lossy(&cls[..n]);
+        if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+            return;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if !subsystems::tray_owner(pid) {
+            return;
+        }
+        let usable = |h: HWND| {
+            !h.is_invalid()
+                && h != fg
+                && IsWindow(Some(h)).as_bool()
+                && !IsIconic(h).as_bool()
+                && !is_own(h)
+                && crate::shell::is_app_window(h)
+                && GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0
+        };
+        let mut back = with(|s| s.last_app).unwrap_or_default();
+        if !usable(back) {
+            // none seen yet (the shell just started): the first real app window below the popup
+            back = HWND::default();
+            let mut h = GetWindow(fg, GW_HWNDNEXT).unwrap_or_default();
+            for _ in 0..256 {
+                if h.is_invalid() {
+                    break;
+                }
+                if usable(h) {
+                    back = h;
+                    break;
+                }
+                h = GetWindow(h, GW_HWNDNEXT).unwrap_or_default();
+            }
+        }
+        if usable(back) {
+            let _ = SetForegroundWindow(back);
+        } else {
+            let _ = PostMessageW(Some(fg), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+        }
     }
 }
 
@@ -2013,6 +2099,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 T_RESUME => { let _ = KillTimer(Some(h), T_RESUME); on_resume(); }
                 T_RESERVE_CHECK => { let _ = KillTimer(Some(h), T_RESERVE_CHECK); ensure_reserved(); }
                 T_RASTO_WALK => rasto_walk_frame(),
+                T_TRAY_MENU => tray_menu_tick(),
                 T_PET_FX => { with(|s| if s.rasto_home.is_some() { pet_home_frame(s) } else { sync_home_rasto(s) }); }
                 T_RASTO_ROAM => { start_rasto_walk(); arm_rasto_roam(); }
                 T_RIPPLE => {
@@ -2127,7 +2214,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                         Some(topbar::Hit::Pet) => { with(|s| { s.bar_fx.on_pet(Instant::now()); arm_bar_fx(s); }); paint(Role::Bar); rasto_clicked(); }
                         Some(topbar::Hit::Workspace(i)) => crate::wm_bridge::action(&format!("focus-workspace {i}")),
                         Some(topbar::Hit::TrayMore) => { with(|s| s.top.tray_expanded = !s.top.tray_expanded); paint(Role::Bar); }
-                        Some(topbar::Hit::Tray(id)) => subsystems::tray_click(&id, false),
+                        Some(topbar::Hit::Tray(id)) => { subsystems::tray_click(&id, false); watch_tray_menu(&id); }
                         None => {}
                     }
                 }
@@ -2158,7 +2245,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         }
         WM_RBUTTONUP if role == Some(Role::Bar) => {
             let (x, y) = hit_point(h, l);
-            if let Some(Some(topbar::Hit::Tray(id))) = with(|s| s.hits_bar.iter().find(|(r, _)| r.contains(x, y)).map(|(_, hh)| hh.clone())) { subsystems::tray_click(&id, true); }
+            if let Some(Some(topbar::Hit::Tray(id))) = with(|s| s.hits_bar.iter().find(|(r, _)| r.contains(x, y)).map(|(_, hh)| hh.clone())) { subsystems::tray_click(&id, true); watch_tray_menu(&id); }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -2352,6 +2439,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             let (x, y) = ((l.0 & 0xffff) as i16 as i32, (l.0 >> 16) as i16 as i32);
             let target = WindowFromPoint(POINT { x, y });
             let root_target = GetAncestor(target, GA_ROOT);
+            if is_own(root_target) {
+                close_foreign_popup();
+            }
             if !is_own(root_target) {
                 let (panel_open, cap_open) = with(|s| (s.pn.tab.is_some(), s.cap.expanded)).unwrap_or((false, false));
                 if panel_open { close_panel(); }
@@ -2879,6 +2969,7 @@ pub fn run() -> std::io::Result<()> {
             panel_slide: 0.,
             cap_anim: None,
             cap_prev: HWND::default(),
+            last_app: HWND::default(),
             bar_fx: Default::default(),
             fs_hidden: false,
             cap_morph: 0.,
@@ -3456,5 +3547,115 @@ fn pet_home_frame(s: &mut Shell) {
                 let _ = KillTimer(Some(s.rasto), T_PET_FX);
             }
         }
+    }
+}
+
+// ── tray menus ───────────────────────────────────────────────────────────────────────────────
+
+/// The app behind a clicked tray icon, its icon on screen and the bar's bottom (pixels), and the
+/// checks left.
+struct TrayWatch {
+    pid: u32,
+    icon: RECT,
+    bar_bottom: i32,
+    left: u8,
+    /// The app's windows before the click: only one that appears after it can be its menu
+    /// (Explorer, which owns the Bluetooth icon, also owns the desktop and edge windows).
+    before: Vec<isize>,
+}
+
+/// Visible top-level windows of a process.
+fn windows_of(pid: u32) -> Vec<(HWND, RECT)> {
+    struct Find {
+        pid: u32,
+        found: Vec<(HWND, RECT)>,
+    }
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> windows::core::BOOL {
+        let f = &mut *(l.0 as *mut Find);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        let mut r = RECT::default();
+        if pid == f.pid && IsWindowVisible(h).as_bool() && GetWindowRect(h, &mut r).is_ok() {
+            f.found.push((h, r));
+        }
+        windows::core::BOOL(1)
+    }
+    let mut f = Find { pid, found: vec![] };
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut f as *mut Find as isize));
+    }
+    f.found
+}
+thread_local! { static TRAY_WATCH: std::cell::RefCell<Option<TrayWatch>> = const { std::cell::RefCell::new(None) }; }
+
+/// Some apps place their tray menu from where Explorer's own (hidden) taskbar would show the icon,
+/// the top-left corner of the screen: the menu then opened over the bar's tray icons, covered them
+/// and seemed stuck (Bluetooth does this; it lives inside Explorer, so its question never reaches
+/// our tray host). For a second after a click, such a menu is moved under the icon instead.
+fn watch_tray_menu(id: &str) {
+    let Some(pid) = subsystems::tray_owner_pid(id) else {
+        return;
+    };
+    let Some((icon, bar_bottom)) = with(|s| unsafe {
+        let mut b = RECT::default();
+        let _ = GetWindowRect(s.bar, &mut b);
+        let k = scale(s.bar);
+        let r = s.hits_bar.iter().find(|(_, h)| matches!(h, topbar::Hit::Tray(i) if i == id)).map(|(r, _)| *r)?;
+        Some((
+            RECT {
+                left: b.left + (r.x * k).round() as i32,
+                top: b.top + (r.y * k).round() as i32,
+                right: b.left + ((r.x + r.w) * k).round() as i32,
+                bottom: b.top + ((r.y + r.h) * k).round() as i32,
+            },
+            b.bottom,
+        ))
+    })
+    .flatten() else {
+        return;
+    };
+    let before = windows_of(pid).into_iter().map(|(h, _)| h.0 as isize).collect();
+    TRAY_WATCH.with(|w| *w.borrow_mut() = Some(TrayWatch { pid, icon, bar_bottom, left: 25, before }));
+    with(|s| unsafe {
+        SetTimer(Some(s.bar), T_TRAY_MENU, 40, None);
+    });
+}
+
+fn tray_menu_tick() {
+    let Some((pid, icon, bar_bottom, left, before)) = TRAY_WATCH.with(|w| w.borrow().as_ref().map(|t| (t.pid, t.icon, t.bar_bottom, t.left, t.before.clone()))) else {
+        return;
+    };
+    let (sw, sh) = screen();
+    let found: Vec<(HWND, RECT)> = windows_of(pid)
+        .into_iter()
+        .filter(|(h, r)| unsafe {
+            let style = GetWindowLongW(*h, GWL_STYLE) as u32;
+            !before.contains(&(h.0 as isize))
+                && style & WS_CAPTION.0 != WS_CAPTION.0
+                && r.top < bar_bottom
+                && r.bottom > 0
+                && r.right - r.left > 20
+                && r.right - r.left < sw / 2
+                && r.bottom - r.top < sh * 4 / 5
+        })
+        .collect();
+    for (h, r) in &found {
+        let w = r.right - r.left;
+        let x = icon.left.min(sw - w).max(0);
+        unsafe {
+            let _ = SetWindowPos(*h, None, x, bar_bottom + 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+    if !found.is_empty() || left <= 1 {
+        TRAY_WATCH.with(|w| *w.borrow_mut() = None);
+        with(|s| unsafe {
+            let _ = KillTimer(Some(s.bar), T_TRAY_MENU);
+        });
+    } else {
+        TRAY_WATCH.with(|w| {
+            if let Some(t) = w.borrow_mut().as_mut() {
+                t.left -= 1;
+            }
+        });
     }
 }
